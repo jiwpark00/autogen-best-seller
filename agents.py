@@ -4,9 +4,10 @@ from dotenv import load_dotenv
 from autogen_agentchat.agents import AssistantAgent
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_core.models import ModelFamily
-from autogen_agentchat.teams import RoundRobinGroupChat
+from autogen_agentchat.teams import SelectorGroupChat
 from autogen_agentchat.conditions import MaxMessageTermination
 import asyncio
+from autogen_core.model_context import TokenLimitedChatCompletionContext
 
 load_dotenv()
 
@@ -36,9 +37,12 @@ gemini_client = OpenAIChatCompletionClient(
     },
 )
 
+writer_a_context = TokenLimitedChatCompletionContext(model_client=groq_client, token_limit=4000)
 writer_a = AssistantAgent(
     name="writer_a",
     model_client=groq_client,
+    model_context=writer_a_context,
+    model_client_stream=True,
     system_message=(
         "You are Writer-A, a fiction writer drafting scenes for a thriller/"
         "supernatural short story. Write vivid, tense prose. Never ask "
@@ -51,6 +55,7 @@ writer_a = AssistantAgent(
 writer_b = AssistantAgent(
     name="writer_b",
     model_client=gemini_client,
+    model_client_stream=True,
     system_message=(
         "You are Writer-B, a fiction writer drafting scenes for a thriller/"
         "supernatural short story, alternating with Writer-A. Match the "
@@ -59,9 +64,12 @@ writer_b = AssistantAgent(
     ),
 )
 
+plotter_context = TokenLimitedChatCompletionContext(model_client=groq_client, token_limit=4000)
 plotter = AssistantAgent(
     name="plotter",
     model_client=groq_client,
+    model_context=plotter_context,
+    model_client_stream=True,
     system_message=(
         "You are the Plotter for a thriller/supernatural short story "
         "(~3,000 words, soft target). First, produce a full outline: "
@@ -75,6 +83,7 @@ plotter = AssistantAgent(
 critic = AssistantAgent(
     name="critic",
     model_client=gemini_client,
+    model_client_stream=True,
     system_message=(
         "You are the Critic. Review each drafted scene against the "
         "outline and thriller/supernatural genre conventions (pacing, "
@@ -84,11 +93,46 @@ critic = AssistantAgent(
     ),
 )
 
-async def main():
-    team = RoundRobinGroupChat(
+def scene_selector(messages):
+    if not messages:
+        return "plotter"
+    
+    last = messages[-1]
+
+    if last.source == "plotter":
+        return "writer_a" # first scene always starts with Writer-A
+    
+    if last.source in ("writer_a", "writer_b"):
+        return "critic"
+    
+    if last.source == "critic":
+        verdict = (last.content or "").strip().upper()
+        drafting_writer = next(
+            m.source for m in reversed(messages[:-1]) if m.source in ("writer_a", "writer_b")
+        )
+        if verdict.startswith("REVISE"):
+            return drafting_writer # send it back to whoever drafted it
+        
+        # APPROVED: alternate to the other writer for the next scene
+        approved_count = sum(
+            1
+            for m in messages
+            if m.source == "critic" and (m.content or "").strip().upper().startswith("APPROVED")
+        )
+        return "writer_a" if approved_count % 2 == 0 else "writer_b"
+
+    return "plotter"
+
+def build_team():
+    return SelectorGroupChat(
         participants=[plotter, writer_a, critic, writer_b],
+        model_client=groq_client, # only used as a fallback; scene_selector never returns None
+        selector_func=scene_selector,
         termination_condition=MaxMessageTermination(max_messages=6)
     )
+
+async def main():
+    team = build_team()
 
     async for message in team.run_stream(
         task="Plotter: produce a short outline (premise, one twist, 3 scenes) "
